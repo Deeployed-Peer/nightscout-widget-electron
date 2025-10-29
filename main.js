@@ -1,8 +1,11 @@
 const { app, BrowserWindow, powerMonitor, ipcMain, nativeTheme, shell, dialog } = require(`electron`);
 const path = require(`path`);
-const { readFileSync } = require(`fs`);
-const { exec } = require(`child_process`);
-const Store = require(`electron-store`);
+const { readFileSync, readFile } = require(`fs`);
+const { promisify } = require(`util`);
+
+const readFileAsync = promisify(readFile);
+const { spawn } = require(`child_process`);
+const Store = require(`electron-store`).default;
 const Ajv = require(`ajv`);
 const log = require(`./js/logger`);
 const requestToUpdate = require(`./js/auto-update`);
@@ -78,7 +81,10 @@ const createWindow = () => {
     x: widgetBounds.x,
     y: widgetBounds.y,
     webPreferences: {
-      preload: path.join(__dirname, `js/preload.js`)
+      preload: path.join(__dirname, `js/preload.js`),
+      nodeIntegration: false,
+      contextIsolation: true,
+      sandbox: false
     },
     alwaysOnTop: true,
     frame: false,
@@ -111,7 +117,10 @@ const createWindow = () => {
     x: getPosition().x,
     y: getPosition().y,
     webPreferences: {
-      preload: path.join(__dirname, `js/preload.js`)
+      preload: path.join(__dirname, `js/preload.js`),
+      nodeIntegration: false,
+      contextIsolation: true,
+      sandbox: false
     },
     transparent: true,
     show: configValid ? false : true,
@@ -125,7 +134,7 @@ const createWindow = () => {
 
   settingsWindow.webContents.once(`ready-to-show`, () => {
     ipcMain.on(`check-validation`, () => {
-      if (!configValid) {
+      if (!configValid && validate.errors && validate.errors.length > 0) {
         const errorPath = validate.errors[0].instancePath.substring(1).replaceAll(`/`, `.`);
         const errorReason = validate.errors[0].message;
         const errorMessage = `Config invalid on: ${errorPath}\nReason: ${errorReason}`;
@@ -158,8 +167,11 @@ const createWindow = () => {
       const missingDependencies = [];
 
       Object.entries(linuxDependencies).forEach(([package, command]) => {
-        exec(`which ${command}`, (error) => {
-          if (error) {
+        // Use spawn with proper argument handling instead of exec for security
+        const whichProcess = spawn(`which`, [command]);
+        
+        whichProcess.on(`close`, (code) => {
+          if (code !== 0) {
             log.error(`${package} is not installed on your system.`);
             missingDependencies.push(package);
           } else {
@@ -180,10 +192,12 @@ const createWindow = () => {
 
     mainWindow.webContents.on(`ready-to-show`, () => {
       checkDependencies();
-      exec(`wmctrl -r "${mainWindow.getTitle()}" -b add,skip_taskbar`, (error) => {
-        if (error) {
-          log.error(`Failed to execute wmctrl: ${error.message}`);
-        }
+      // Use spawn with proper argument handling instead of exec for security
+      const title = mainWindow.getTitle();
+      const wmctrlProcess = spawn(`wmctrl`, [`-r`, title, `-b`, `add,skip_taskbar`]);
+      
+      wmctrlProcess.on(`error`, (error) => {
+        log.error(`Failed to execute wmctrl: ${error.message}`);
       });
     });
   }
@@ -353,9 +367,14 @@ app.whenReady().then(() => {
   });
 
   ipcMain.handle(`get-translate`, async (evt, language) => {
-
-    const translation = JSON.parse(readFileSync(path.join(__dirname, `localization/locales/${language}.json`)));
-    return translation;
+    try {
+      const data = await readFileAsync(path.join(__dirname, `localization/locales/${language}.json`));
+      const translation = JSON.parse(data);
+      return translation;
+    } catch (err) {
+      log.error(`Failed to load translation for language ${language}:`, err);
+      throw err;
+    }
   });
 
   ipcMain.on(`set-settings`, (evt, data) => {
